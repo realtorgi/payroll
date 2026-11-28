@@ -41,8 +41,8 @@
             <div class="max-w-xl mx-auto flex justify-between items-center">
                 <div class="flex items-center gap-2">
                     <p id="topNoticeText" class="text-[11px] text-slate-400">급여일: 매월 5일 | 정산 자동 관리 시스템</p>
-                    <span id="cloudStatus" class="text-[10px] bg-emerald-950 text-emerald-400 border border-emerald-800 px-1.5 py-0.5 rounded-full flex items-center gap-1">
-                        <span class="w-1.5 h-1.5 bg-emerald-400 rounded-full animate-pulse"></span> 데이터 실시간 동기화 중
+                    <span id="cloudStatus" class="text-[10px] bg-amber-950 text-amber-300 border border-amber-800 px-2 py-0.5 rounded-full flex items-center gap-1">
+                        <span class="w-1.5 h-1.5 bg-amber-400 rounded-full animate-pulse"></span> 서버 연결 확인 중...
                     </span>
                 </div>
                 <div class="flex items-center gap-2">
@@ -310,8 +310,25 @@
 
         window.dbInstance = db;
         window.appId = appId;
+        window.isCloudConnected = false;
+
+        function setCloudStatusBadge(type, text) {
+            const el = document.getElementById('cloudStatus');
+            if (!el) return;
+            if (type === 'ok') {
+                el.className = "text-[10px] bg-emerald-950 text-emerald-400 border border-emerald-800 px-2 py-0.5 rounded-full flex items-center gap-1";
+                el.innerHTML = `<span class="w-1.5 h-1.5 bg-emerald-400 rounded-full animate-pulse"></span> ${text}`;
+            } else if (type === 'syncing') {
+                el.className = "text-[10px] bg-indigo-950 text-indigo-300 border border-indigo-800 px-2 py-0.5 rounded-full flex items-center gap-1";
+                el.innerHTML = `<span class="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-ping"></span> ${text}`;
+            } else {
+                el.className = "text-[10px] bg-rose-950 text-rose-300 border border-rose-800 px-2 py-0.5 rounded-full flex items-center gap-1";
+                el.innerHTML = `<span class="w-1.5 h-1.5 bg-rose-400 rounded-full"></span> ${text}`;
+            }
+        }
 
         async function initCloud() {
+            setCloudStatusBadge('syncing', '서버 연결 중...');
             try {
                 if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
                     await signInWithCustomToken(auth, __initial_auth_token);
@@ -322,40 +339,58 @@
                 console.warn("Auth note:", e);
             }
 
+            // 1. 인보이스 실시간 동기화
             const publicInvoicesRef = collection(db, 'artifacts', appId, 'public', 'data', 'invoices');
-            
-            // 실시간 리스너: 폰이나 PC 어디서든 데이터 변경 시 즉시 동기화
             onSnapshot(publicInvoicesRef, (snapshot) => {
+                window.isCloudConnected = true;
+                setCloudStatusBadge('ok', '실시간 서버 동기화됨');
+
                 let fetchedInvoices = [];
                 snapshot.forEach(docSnap => {
                     fetchedInvoices.push({ id: docSnap.id, ...docSnap.data() });
                 });
                 
-                if (fetchedInvoices.length > 0) {
-                    window.db = fetchedInvoices;
-                    localStorage.setItem('sea_invoices_shared', JSON.stringify(fetchedInvoices));
-                } else {
-                    const localData = localStorage.getItem('sea_invoices_shared');
-                    if (localData) {
-                        try {
-                            const parsed = JSON.parse(localData);
-                            window.db = parsed;
-                        } catch(e){}
-                    }
-                }
+                // 서버 상태를 정본으로 즉시 반영
+                window.db = fetchedInvoices;
+                localStorage.setItem('sea_invoices_shared', JSON.stringify(fetchedInvoices));
                 
-                if (window.loggedInTeacher) {
+                if (window.loggedInTeacher && window.renderMyInvoices) {
                     window.renderMyInvoices();
                 }
                 if (window.renderDirectorDashboard) {
                     window.renderDirectorDashboard();
                 }
             }, (error) => {
-                console.warn("Firestore listener fallback:", error);
+                console.error("Firestore listener error:", error);
+                window.isCloudConnected = false;
+                setCloudStatusBadge('err', '오프라인(로컬 저장) - DB 권한 확인 필요');
+            });
+
+            // 2. 선생님 개인 비밀번호 실시간 동기화
+            const pwdDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'passwords');
+            onSnapshot(pwdDocRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const cloudPwds = docSnap.data();
+                    window.teacherPasswords = { ...window.teacherPasswords, ...cloudPwds };
+                    localStorage.setItem('sea_passwords_shared', JSON.stringify(window.teacherPasswords));
+                }
+            }, (error) => {
+                console.warn("Password sync note:", error);
             });
         }
 
+        window.savePasswordToCloud = async function(pwdsObj) {
+            localStorage.setItem('sea_passwords_shared', JSON.stringify(pwdsObj));
+            try {
+                const pwdDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'passwords');
+                await setDoc(pwdDocRef, pwdsObj, { merge: true });
+            } catch (e) {
+                console.error("Cloud password save error:", e);
+            }
+        };
+
         window.saveInvoiceToCloud = async function(invObj) {
+            setCloudStatusBadge('syncing', '원장님 서버로 전송 중...');
             let currentLocal = [];
             try {
                 const stored = localStorage.getItem('sea_invoices_shared');
@@ -376,13 +411,25 @@
 
             try {
                 const invDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'invoices', invObj.id);
-                await setDoc(invDocRef, invObj);
+                const cleanObj = JSON.parse(JSON.stringify(invObj));
+                await setDoc(invDocRef, cleanObj);
+                setCloudStatusBadge('ok', '전송 및 동기화 완료');
+                return true;
             } catch(e) {
-                console.error("Cloud save note:", e);
+                console.error("Cloud save error:", e);
+                setCloudStatusBadge('err', '서버 전송 실패 (권한/네트워크 오류)');
+                if (window.showAlert) {
+                    window.showAlert(
+                        "서버 전송 오류",
+                        "내 휴대폰에는 임시 저장되었으나 원장님 서버로 전송되지 못했습니다. (Firebase Firestore 보안 규칙 또는 인터넷 연결을 확인해 주세요: " + e.message + ")"
+                    );
+                }
+                return false;
             }
         };
 
         window.deleteInvoiceFromCloud = async function(invId) {
+            setCloudStatusBadge('syncing', '서버에서 삭제 중...');
             let currentLocal = [];
             try {
                 const stored = localStorage.getItem('sea_invoices_shared');
@@ -398,8 +445,10 @@
             try {
                 const invDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'invoices', invId);
                 await deleteDoc(invDocRef);
+                setCloudStatusBadge('ok', '실시간 서버 동기화됨');
             } catch(e) {
-                console.error("Cloud delete note:", e);
+                console.error("Cloud delete error:", e);
+                setCloudStatusBadge('err', '삭제 동기화 실패');
             }
         };
 
@@ -729,7 +778,11 @@
 
             teacherPasswords[loggedInTeacher] = newPwd;
             window.teacherPasswords[loggedInTeacher] = newPwd;
-            localStorage.setItem('sea_passwords_shared', JSON.stringify(window.teacherPasswords));
+            if (window.savePasswordToCloud) {
+                window.savePasswordToCloud(window.teacherPasswords);
+            } else {
+                localStorage.setItem('sea_passwords_shared', JSON.stringify(window.teacherPasswords));
+            }
 
             closePasswordChangeModal();
             showAlert(currentLang === 'ko' ? "변경 완료" : "Password Changed", currentLang === 'ko' ? `[${loggedInTeacher}] 선생님의 개인 비밀번호가 안전하게 변경되었습니다.` : `Password updated.`);
@@ -1011,7 +1064,7 @@
             return total;
         }
 
-        function submitInvoice() {
+        async function submitInvoice() {
             const month = document.getElementById('invoiceMonth').value;
 
             const validItems = items.filter(i => i.date || (i.topics && i.topics.trim() !== ''));
@@ -1045,8 +1098,9 @@
 
             window.editingInvoiceId = editingId;
 
+            let cloudSuccess = true;
             if (window.saveInvoiceToCloud) {
-                window.saveInvoiceToCloud(newInv);
+                cloudSuccess = await window.saveInvoiceToCloud(newInv);
             } else {
                 let currentDb = getStoredInvoices();
                 const existingIdx = currentDb.findIndex(i => i.id === newInv.id);
@@ -1061,7 +1115,9 @@
 
             renderMyInvoices();
             renderDirectorDashboard();
-            showAlert(currentLang === 'ko' ? "제출 완료" : "Submission Complete", loggedInTeacher + " 선생님의 인보이스가 지남원장님께 성공적으로 제출/수정되었습니다!");
+            if (cloudSuccess) {
+                showAlert(currentLang === 'ko' ? "제출 완료" : "Submission Complete", loggedInTeacher + " 선생님의 인보이스가 지남원장님께 실시간 전송되었습니다!");
+            }
         }
 
         function editMyInvoice(invId) {
@@ -1263,6 +1319,7 @@
             modalBox.classList.remove('hidden');
         }
 
+        window.showAlert = showAlert;
         window.deleteInv = deleteInv;
         window.editMyInvoice = editMyInvoice;
         window.renderMyInvoices = renderMyInvoices;
